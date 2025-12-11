@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM golang:1.25.1 AS build
+FROM --platform=$BUILDPLATFORM golang:1.25.5 AS build
 WORKDIR /src
 ENV CGO_ENABLED=0 GO111MODULE=on GOTOOLCHAIN=auto GOPROXY=https://proxy.golang.org,direct
 ARG TARGETOS TARGETARCH VERSION=dev COMMIT=none DATE=unknown
