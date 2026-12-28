@@ -2,5 +2,42 @@ apiVersion: v2
 name: k8s-cleanup
 description: Cleanup old pods and jobs in Kubernetes
 type: application
-version: 0.1.12
-appVersion: "0.1.12"
+version: 0.2.0
+appVersion: "v0.2.0"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/onurbalmeida/k8s-cleanup
+sources:
+  - https://github.com/onurbalmeida/k8s-cleanup
+keywords:
+  - cleanup
+  - cronjob
+  - garbage-collection
+  - jobs
+  - pods
+maintainers:
+  - name: onurbalmeida
+    url: https://github.com/onurbalmeida
+annotations:
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/links: |
+    - name: Changelog
+      url: https://github.com/onurbalmeida/k8s-cleanup/blob/main/CHANGELOG.md
+  # Review the two annotations below on every release.
+  artifacthub.io/containsSecurityUpdates: "true"
+  artifacthub.io/changes: |
+    - kind: security
+      description: Go 1.27.5, updated modules and Debian 13 distroless base image
+    - kind: security
+      description: Image runs as non-root and the chart sets a restricted securityContext
+    - kind: security
+      description: ClusterRole no longer allows deleting namespaces or cronjobs
+    - kind: fixed
+      description: args.kinds was ignored, so Pods were cleaned up even with kinds={job}
+    - kind: fixed
+      description: Durations in days and weeks (7d, 2w) are accepted
+    - kind: changed
+      description: Successful cleanups exit with 0 instead of 2, so CronJob runs are no longer marked as failed
+    - kind: added
+      description: Age threshold per state, deletion limit, run summary and webhook/Slack notifications
+    - kind: added
+      description: CronJob options, extra volumes, pod metadata and values.schema.json
