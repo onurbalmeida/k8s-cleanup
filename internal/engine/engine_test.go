@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -9,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func ns(name string) *corev1.Namespace {
@@ -135,5 +138,51 @@ func Test_Delete_Pod_And_Job(t *testing.T) {
 	}
 	if err := e.Delete(context.Background(), Candidate{Kind: "job", Namespace: "test", Name: "j-del"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func Test_FindCandidates_PerStateThreshold_OldestFirst(t *testing.T) {
+	ago := func(h int) time.Time { return time.Now().Add(-time.Duration(h) * time.Hour) }
+	c := fake.NewSimpleClientset(
+		pod("test", "ok-2h", corev1.PodSucceeded, "", ago(2), nil),
+		pod("test", "fail-2h", corev1.PodFailed, "", ago(2), nil),
+		pod("test", "fail-200h", corev1.PodFailed, "", ago(200), nil),
+		pod("test", "ev-2h", corev1.PodFailed, "Evicted", ago(2), nil),
+		pod("test", "ev-30h", corev1.PodFailed, "Evicted", ago(30), nil),
+		job("test", "job-ok-3h", "Succeeded", ago(3), nil),
+	)
+	hour, week := time.Hour, 7*24*time.Hour
+	e := New(c, Config{
+		OlderThan:          24 * time.Hour, // used by evicted
+		CompletedOlderThan: &hour,
+		FailedOlderThan:    &week,
+		Kinds:              []string{"pod", "job"},
+		Namespaces:         []string{"test"},
+		IncludeCompleted:   true, IncludeFailed: true, IncludeEvicted: true,
+	})
+	list, err := e.FindCandidates(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, x := range list {
+		got = append(got, x.Name)
+	}
+	want := []string{"fail-200h", "ev-30h", "job-ok-3h", "ok-2h"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+func Test_Delete_AlreadyGone_And_UIDPrecondition(t *testing.T) {
+	c := fake.NewSimpleClientset()
+	e := New(c, Config{})
+	err := e.Delete(context.Background(), Candidate{Kind: "pod", Namespace: "test", Name: "x", UID: "u1"})
+	if !errors.Is(err, ErrAlreadyGone) {
+		t.Fatalf("want ErrAlreadyGone, got %v", err)
+	}
+	del := c.Actions()[0].(k8stesting.DeleteActionImpl)
+	if p := del.DeleteOptions.Preconditions; p == nil || p.UID == nil || *p.UID != "u1" {
+		t.Fatalf("missing UID precondition: %+v", p)
 	}
 }

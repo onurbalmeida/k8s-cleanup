@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"context"
 	"os"
+	"os/signal"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -68,6 +71,9 @@ var rootCmd = &cobra.Command{
   # Actually delete completed pods older than 7d in a namespace
   k8s-cleanup run --namespace my-ns --completed --failed=false --dry-run=false --older-than 7d
 
+  # Remove completed after 1h but keep failed for 7d, at most 100 per run
+  k8s-cleanup run --all-namespaces --completed-older-than 1h --failed-older-than 7d --max-deletions 100 --dry-run=false
+
   # Use label selector and write NDJSON audit
   k8s-cleanup run --all-namespaces --label-selector app=myapp --audit-file audit.ndjson
 
@@ -83,7 +89,7 @@ func Execute() int {
 	rootCmd.SetVersionTemplate("k8s-cleanup version {{.Version}}\n")
 
 	rootCmd.SetUsageTemplate(rootCmd.UsageTemplate() +
-		"\nEnvironment variables:\n  KUBECONFIG\tPath to kubeconfig file(s)\n")
+		"\nEnvironment variables:\n  KUBECONFIG\tPath to kubeconfig file(s)\n  K8S_CLEANUP_WEBHOOK_URL\tWebhook URL (same as --webhook-url)\n")
 
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "Config file (YAML)")
 	rootCmd.PersistentFlags().StringVar(&verbosity, "log-level", "info", "Log level: trace|debug|info|warn|error")
@@ -92,7 +98,10 @@ func Execute() int {
 	cobra.AddTemplateFunc("runtimeOS", func() string { return runtime.GOOS })
 	cobra.AddTemplateFunc("runtimeArch", func() string { return runtime.GOARCH })
 
-	if err := rootCmd.Execute(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := rootCmd.ExecuteContext(ctx); err != nil {
 		log.Error().Err(err).Msg("command failed")
 		if exitCode < 3 {
 			exitCode = 3
