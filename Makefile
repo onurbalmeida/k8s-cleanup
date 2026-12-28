@@ -5,7 +5,7 @@ COMMIT  ?= $(shell git rev-parse --short HEAD || echo none)
 DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X $(PKG)/cmd.Version=$(VERSION) -X $(PKG)/cmd.Commit=$(COMMIT) -X $(PKG)/cmd.Date=$(DATE) -X $(PKG)/cmd.BuiltBy=make
 
-.PHONY: build run test tidy lint e2e clean
+.PHONY: build run test tidy lint e2e-go chart clean
 
 build:
 	go build -ldflags '$(LDFLAGS)' -o bin/$(APP) .
@@ -25,6 +25,10 @@ lint:
 
 e2e-go:
 	go test -v -tags=e2e ./test/e2e
+
+chart:
+	helm lint chart/k8s-cleanup
+	helm template t chart/k8s-cleanup >/dev/null
 
 clean:
 	rm -rf bin
