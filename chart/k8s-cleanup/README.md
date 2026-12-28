@@ -1,101 +1,117 @@
-# k8s-cleanup (Helm Chart)
+# k8s-cleanup
 
-![Helm](https://img.shields.io/badge/helm-oci-blue)
-![Registry](https://img.shields.io/badge/registry-ghcr.io-black)
-![License](https://img.shields.io/badge/license-Apache--2.0-green)
+Deletes finished Pods and Jobs once they reach a certain age. It covers completed, failed and evicted ones, and leaves anything still running alone. The chart installs it as a CronJob, or as a Job if you only want to run it once.
 
-Cleanup **old Pods and Jobs** in Kubernetes. Deploy as a **one‑shot Job** or a **scheduled CronJob**. Built in Go for speed, safety, and clear logs.
+Dry-run is on by default, so a fresh install only logs what it would delete.
 
----
+## Install
 
-## 🚀 Quick start
+You need Helm 3.8 or newer and Kubernetes 1.25 or newer.
 
-> Requirements: **Helm ≥ 3.8** (OCI support), **Kubernetes ≥ 1.25**.
-
-### Run once (Job)
 ```bash
-helm install cleanup oci://ghcr.io/onurbalmeida/charts/k8s-cleanup   --version 0.2.0   -n ops --create-namespace   --set schedule=""   --set args.allNamespaces=false   --set args.namespace=cleanup-test   --set args.olderThan=12h   --set args.dryRun=false
+helm install cleanup oci://ghcr.io/onurbalmeida/charts/k8s-cleanup \
+  --namespace ops --create-namespace
 ```
 
-### Run on a schedule (CronJob, daily at 02:00)
+This runs every day at 02:00, checks all namespaces except `kube-system`, `kube-public` and `local-path-storage`, and reports anything older than 24 hours.
+
+To see the result without waiting for the schedule, start a run by hand and read its log:
+
 ```bash
-helm install cleanup oci://ghcr.io/onurbalmeida/charts/k8s-cleanup   --version 0.2.0   -n ops --create-namespace   --set schedule="0 2 * * *"   --set args.allNamespaces=true   --set args.olderThan=24h   --set args.dryRun=false
+kubectl -n ops create job --from=cronjob/cleanup-k8s-cleanup cleanup-test
+kubectl -n ops logs -f job/cleanup-test
 ```
 
-Inspect the chart directly from the registry:
+If the list looks right, turn dry-run off:
+
 ```bash
-helm show chart  oci://ghcr.io/onurbalmeida/charts/k8s-cleanup --version 0.2.0
-helm show values oci://ghcr.io/onurbalmeida/charts/k8s-cleanup --version 0.2.0
+helm upgrade cleanup oci://ghcr.io/onurbalmeida/charts/k8s-cleanup \
+  --namespace ops \
+  --set args.dryRun=false
 ```
 
-> 💡 **Note:** `image.tag` defaults to the version that matches the chart, so you only need to set it to override that.
+Without `--version` Helm picks the latest release. Pin it for anything you care about.
 
----
+## Examples
 
-## ✨ Features
+These are values files. Pass them with `-f values.yaml`.
 
-- Deletes **Pods** and **Jobs** older than a given threshold (`--older-than`).
-- Filters by state (**Succeeded**, **Failed**, **Evicted**).
-- Works **cluster‑wide** or **per namespace**.
-- **Protection selector** (e.g., keep anything labeled `keep=true`).
-- Separate thresholds per state, and a **deletion limit** per run.
-- Run **summary**, optionally sent to a **webhook or Slack**.
-- Concurrency‑limited deletions, **dry‑run** mode, optional **JSON** output/audit.
+Remove completed resources after an hour, keep failed ones for a week so there is time to debug them, and delete at most 100 per run:
 
----
-
-## 🔧 Common recipes
-
-Single namespace cleanup:
-```bash
-helm upgrade --install cleanup oci://ghcr.io/onurbalmeida/charts/k8s-cleanup   --version 0.2.0 -n ops   --set schedule=""   --set args.allNamespaces=false   --set args.namespace=cleanup-test   --set args.olderThan=12h   --set args.failed=true --set args.completed=true --set args.evicted=true   --set args.dryRun=false
+```yaml
+schedule: "*/30 * * * *"
+args:
+  dryRun: false
+  completedOlderThan: 1h
+  failedOlderThan: 7d
+  maxDeletions: 100
 ```
 
-Cluster‑wide but skip system + Helm namespace (`ops`):
-```bash
-helm upgrade --install cleanup oci://ghcr.io/onurbalmeida/charts/k8s-cleanup   --version 0.2.0 -n ops   --set schedule="*/30 * * * *"   --set args.allNamespaces=true   --set args.excludeNamespaces="{ops,kube-system,kube-public,local-path-storage}"   --set args.olderThan=24h --set args.dryRun=false
+Run once, in a single namespace:
+
+```yaml
+schedule: ""
+args:
+  dryRun: false
+  allNamespaces: false
+  namespace: my-app
+  olderThan: 12h
 ```
 
-Only Jobs (skip Pods):
-```bash
---set args.kinds="{job}"
+Only Jobs, at 02:00 Lisbon time (time zones need Kubernetes 1.27 or newer):
+
+```yaml
+schedule: "0 2 * * *"
+cronjob:
+  timeZone: Europe/Lisbon
+args:
+  dryRun: false
+  kinds: [job]
 ```
 
-Protect by label (default keeps `keep=true`):
+Deleting a Job also deletes its Pods.
+
+### Keeping something
+
+Anything labelled `keep=true` is skipped. Put the label on the Job as well as on its Pods, because a Pod is removed together with its Job. Use `args.protect` to change the label.
+
+### Slack
+
+Store the webhook URL in a Secret, in the same namespace as the release:
+
 ```bash
---set args.protect="keep=true"
-# or
---set args.protect="do-not-delete=true"
+kubectl -n ops create secret generic cleanup-webhook \
+  --from-literal=url="<your incoming webhook URL>"
 ```
 
-Dry‑run with JSON output and non‑zero exit if changes:
-```bash
---set args.dryRun=true --set args.output=json --set args.exitNonZeroOnChanges=true
+```yaml
+webhook:
+  existingSecret: cleanup-webhook
+  format: slack
 ```
 
-Different thresholds per state, with a deletion limit:
-```bash
---set args.completedOlderThan=1h --set args.failedOlderThan=7d --set args.maxDeletions=100
-```
+By default a message is sent when something was deleted (or would be, in dry-run) or when a run fails. Set `webhook.on` to `always` or `errors` to change that. With `format: json` the same summary goes to any HTTP endpoint.
 
-Slack notifications (the URL comes from a Secret you create):
-```bash
-kubectl -n ops create secret generic cleanup-webhook --from-literal=url="<your incoming webhook URL>"
---set webhook.existingSecret=cleanup-webhook --set webhook.format=slack
-```
+## Upgrading from 0.1.x
 
----
+- `args.kinds` used to be ignored and now works. If you had set it, check that it says what you want.
+- A successful run exits with `0`. It used to exit with `2`, which made Kubernetes mark the Job as failed.
+- Unknown or invalid values now make the install fail.
+- The container runs as non-root with a read-only filesystem. `args.auditFile` has to point to `/tmp` or to a volume you mount.
+- Kubernetes 1.24 is no longer supported.
 
-## 🧰 Values reference
+The [changelog](https://github.com/onurbalmeida/k8s-cleanup/blob/main/CHANGELOG.md) has the full list.
+
+## Values
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `schedule` | string | `"0 2 * * *"` | When set, deploy as **CronJob**; empty for **one‑shot Job** |
+| `schedule` | string | `"0 2 * * *"` | Cron expression. Empty runs it once as a Job |
 | `image.repository` | string | `ghcr.io/onurbalmeida/k8s-cleanup` | Container image repository |
-| `image.tag` | string | chart `.appVersion` | Container image tag (e.g., `v0.2.0`) |
+| `image.tag` | string | chart `.appVersion` | Container image tag (for example `v0.2.0`) |
 | `image.pullPolicy` | string | `IfNotPresent` | Image pull policy |
 | `imagePullSecrets` | list | `[]` | Image pull secrets |
-| `cronjob.timeZone` | string | `""` | IANA time zone (Kubernetes ≥ 1.27) |
+| `cronjob.timeZone` | string | `""` | IANA time zone (Kubernetes 1.27 or newer) |
 | `cronjob.concurrencyPolicy` | string | `Forbid` | `Allow`, `Forbid` or `Replace` |
 | `cronjob.suspend` | bool | `false` | Suspend the schedule |
 | `cronjob.successfulJobsHistoryLimit` | int | `3` | Successful Jobs to keep |
@@ -103,21 +119,21 @@ kubectl -n ops create secret generic cleanup-webhook --from-literal=url="<your i
 | `cronjob.startingDeadlineSeconds` | int | `null` | Deadline for a missed start |
 | `backoffLimit` | int | `1` | Retries before the Job fails |
 | `ttlSecondsAfterFinished` | int | `null` | Remove finished Jobs after N seconds |
-| `args.dryRun` | bool | `true` | Don’t delete, only report |
-| `args.olderThan` | string | `"24h"` | Age threshold (`30m`, `12h`, `7d`, …) |
-| `args.completedOlderThan` | string | `""` | Threshold for **Completed**; empty uses `olderThan` |
-| `args.failedOlderThan` | string | `""` | Threshold for **Failed**; empty uses `olderThan` |
-| `args.evictedOlderThan` | string | `""` | Threshold for **Evicted**; empty uses `olderThan` |
+| `args.dryRun` | bool | `true` | Don't delete, only report |
+| `args.olderThan` | string | `"24h"` | Age threshold (`30m`, `12h`, `7d`, etc.) |
+| `args.completedOlderThan` | string | `""` | Threshold for completed; empty uses `olderThan` |
+| `args.failedOlderThan` | string | `""` | Threshold for failed; empty uses `olderThan` |
+| `args.evictedOlderThan` | string | `""` | Threshold for evicted; empty uses `olderThan` |
 | `args.kinds` | list(string) | `["pod","job"]` | Kinds to target |
-| `args.allNamespaces` | bool | `true` | If true, process all namespaces |
-| `args.namespace` | string | `""` | Namespace when `allNamespaces=false` |
-| `args.excludeNamespaces` | list(string) | `["kube-system","kube-public","local-path-storage"]` | Namespaces to skip (consider adding your Helm ns) |
+| `args.allNamespaces` | bool | `true` | Scan every namespace except the excluded ones |
+| `args.namespace` | string | `""` | Namespace when `allNamespaces=false`. Empty means `default` |
+| `args.excludeNamespaces` | list(string) | `["kube-system","kube-public","local-path-storage"]` | Namespaces to skip when `allNamespaces=true` |
 | `args.labelSelector` | string | `""` | Label selector |
 | `args.fieldSelector` | string | `""` | Field selector |
-| `args.completed` | bool | `true` | Include **Completed** |
-| `args.failed` | bool | `true` | Include **Failed** |
-| `args.evicted` | bool | `true` | Include **Evicted** |
-| `args.protect` | string | `"keep=true"` | Skip resources matching this selector |
+| `args.completed` | bool | `true` | Include completed |
+| `args.failed` | bool | `true` | Include failed |
+| `args.evicted` | bool | `true` | Include evicted |
+| `args.protect` | string | `"keep=true"` | Skip resources with this label (`key` or `key=value`). Empty turns it off |
 | `args.concurrency` | int | `10` | Max parallel deletions |
 | `args.maxDeletions` | int | `0` | Max deletions per run, oldest first (`0` = no limit) |
 | `args.output` | string | `"text"` | Output: `text` or `json` |
@@ -130,8 +146,8 @@ kubectl -n ops create secret generic cleanup-webhook --from-literal=url="<your i
 | `webhook.format` | string | `json` | `json` or `slack` |
 | `webhook.on` | string | `changes` | `always`, `changes` (includes errors) or `errors` |
 | `serviceAccount.create` | bool | `true` | Create a ServiceAccount |
-| `serviceAccount.name` | string | `""` | Use existing SA |
-| `rbac.create` | bool | `true` | Create ClusterRole/Binding |
+| `serviceAccount.name` | string | `""` | Name of the ServiceAccount to use |
+| `rbac.create` | bool | `true` | Create the ClusterRole and ClusterRoleBinding |
 | `podAnnotations` / `podLabels` | object | `{}` | Extra Pod metadata |
 | `podSecurityContext` | object | non-root, UID 65532 | Pod security context |
 | `securityContext` | object | read-only root FS, no capabilities | Container security context |
@@ -141,47 +157,22 @@ kubectl -n ops create secret generic cleanup-webhook --from-literal=url="<your i
 | `tolerations` | list | `[]` | Pod tolerations |
 | `affinity` | object | `{}` | Pod affinity |
 
-Show defaults straight from registry:
-```bash
-helm show values oci://ghcr.io/onurbalmeida/charts/k8s-cleanup --version 0.2.0
-```
+## Permissions
 
----
+The ClusterRole can list namespaces, and list and delete Pods and Jobs. It is cluster-wide even when you clean a single namespace. To use your own role, set `rbac.create=false`.
 
-## 📝 Operational notes
+## Troubleshooting
 
-- **Job vs CronJob**: set `schedule=""` for a one‑shot Job; set a cron expression for a CronJob.
-- **Upgrading a Job**: Jobs have an **immutable Pod template**. To change image/args: delete the existing Job or switch to CronJob.
-- **Exclude your release namespace**: when running cluster‑wide, add your Helm namespace to `args.excludeNamespaces` to avoid touching its own Job pods.
-- **Audit file**: the root filesystem is read-only. `/tmp` is writable but temporary; use `extraVolumes` and `extraVolumeMounts` to persist it.
+**Nothing gets deleted.** Check that `args.dryRun` is `false`, then the age, the excluded namespaces and the `keep=true` label. `helm get values cleanup -n ops -a` shows what the release is using.
 
----
+**`field is immutable` on upgrade.** Kubernetes does not allow changes to an existing Job. With `schedule: ""`, delete the old Job before upgrading.
 
-## 🔍 Troubleshooting
+**The Job is marked as failed.** Exit code `3` means there were errors, and the log says which. Exit code `2` only happens with `args.exitNonZeroOnChanges=true`.
 
-- `ImagePullBackOff`: ensure `image.tag` exists and the image is public on GHCR.
-- `cannot patch ... Job ... field is immutable`: delete the Job before upgrade or use a CronJob.
-- “Nothing deleted”: confirm `--older-than`, `--dry-run=false`, selectors, and namespaces.
+**The audit file is gone.** `/tmp` does not outlive the Pod. Mount something persistent with `extraVolumes` and `extraVolumeMounts`.
 
-Debug commands:
-```bash
-helm status cleanup -n ops
-helm get values cleanup -n ops -a
-helm get manifest cleanup -n ops
-kubectl -n ops logs job/cleanup-k8s-cleanup
-```
+For anything else, [open an issue](https://github.com/onurbalmeida/k8s-cleanup/issues).
 
----
+## License
 
-## 🔖 Versioning
-
-- **Chart version**: Helm packaging (for example `0.2.0`).
-- **AppVersion**: container image tag (for example `v0.2.0`).
-
-See the [changelog](https://github.com/onurbalmeida/k8s-cleanup/blob/main/CHANGELOG.md) before upgrading.
-
----
-
-## 📜 License
-
-Apache 2.0. See the [LICENSE](https://github.com/onurbalmeida/k8s-cleanup/blob/main/LICENSE).
+[Apache 2.0](https://github.com/onurbalmeida/k8s-cleanup/blob/main/LICENSE)

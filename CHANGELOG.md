@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.1
+
+- Rewrote the chart README shown on Artifact Hub. No code changes.
+
 ## v0.2.0
 
 ### Behaviour changes
