@@ -8,19 +8,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go mod tidy -diff
+      - run: go vet ./...
+      - run: go test -race ./...
+
   version:
     name: Bump version and tag
     runs-on: ubuntu-latest
+    needs: test
     permissions:
       contents: write
     outputs:
       tag: ${{ steps.bump.outputs.new_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: bump
-        uses: anothrNick/github-tag-action@1.71.0
+        uses: anothrNick/github-tag-action@1.75.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WITH_V: true
@@ -30,30 +42,19 @@ jobs:
           PRERELEASE: false
           VERBOSE: true
 
-  test:
-    runs-on: ubuntu-latest
-    needs: version
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.25.x'
-      - run: go mod tidy
-      - run: go test ./...
-
   binaries:
     name: Build binaries and GitHub Release
     runs-on: ubuntu-latest
-    needs: [version, test]
+    needs: version
     permissions:
       contents: write
     env:
       TAG: ${{ needs.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version: '1.25.x'
+          go-version-file: go.mod
       - name: Build cross-platform
         run: |
           set -euo pipefail
@@ -65,7 +66,7 @@ jobs:
           GOOS=linux   GOARCH=arm64 go build -buildvcs=false -trimpath -ldflags "-s -w -X github.com/onurbalmeida/k8s-cleanup/cmd.Version=$V -X github.com/onurbalmeida/k8s-cleanup/cmd.Commit=$C -X github.com/onurbalmeida/k8s-cleanup/cmd.Date=$D -X github.com/onurbalmeida/k8s-cleanup/cmd.BuiltBy=gha" -o bin/k8s-cleanup-linux-arm64 .
           GOOS=darwin  GOARCH=arm64 go build -buildvcs=false -trimpath -ldflags "-s -w -X github.com/onurbalmeida/k8s-cleanup/cmd.Version=$V -X github.com/onurbalmeida/k8s-cleanup/cmd.Commit=$C -X github.com/onurbalmeida/k8s-cleanup/cmd.Date=$D -X github.com/onurbalmeida/k8s-cleanup/cmd.BuiltBy=gha" -o bin/k8s-cleanup-darwin-arm64 .
           GOOS=windows GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags "-s -w -X github.com/onurbalmeida/k8s-cleanup/cmd.Version=$V -X github.com/onurbalmeida/k8s-cleanup/cmd.Commit=$C -X github.com/onurbalmeida/k8s-cleanup/cmd.Date=$D -X github.com/onurbalmeida/k8s-cleanup/cmd.BuiltBy=gha" -o bin/k8s-cleanup-windows-amd64.exe .
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}
           files: bin/*
@@ -75,22 +76,22 @@ jobs:
   image:
     name: Build and push container image
     runs-on: ubuntu-latest
-    needs: [version, test]
+    needs: version
     permissions:
       contents: read
       packages: write
     env:
       TAG: ${{ needs.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
+      - uses: docker/metadata-action@v6
         id: meta
         with:
           images: ghcr.io/${{ github.repository }}
@@ -99,7 +100,7 @@ jobs:
             type=raw,value=latest
       - name: Set build date
         run: echo "DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_ENV
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -117,7 +118,7 @@ jobs:
   helm:
     name: Package and push Helm chart
     runs-on: ubuntu-latest
-    needs: [version, test]
+    needs: version
     permissions:
       contents: read
       packages: write
@@ -126,23 +127,12 @@ jobs:
       CHART_DIR: chart/k8s-cleanup
       OWNER: ${{ github.repository_owner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
         with:
-          version: v3.14.4
+          version: v3.22.2
       - name: Helm login to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u ${{ github.actor }} --password-stdin
-      - name: Sync image.tag with TAG (appVersion)
-        env:
-          TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          sed -i -E 's/^appVersion:.*/appVersion: "'$TAG'"/' chart/k8s-cleanup/Chart.yaml
-          awk -v tag="$TAG" '
-            BEGIN{inimg=0}
-            /^image:/ {inimg=1; print; next}
-            inimg==1 && /^[[:space:]]tag:/ {sub(/tag:.*/, "tag: \"" tag "\""); inimg=0}
-            {print}
-          ' chart/k8s-cleanup/values.yaml > chart/k8s-cleanup/values.yaml.tmp && mv chart/k8s-cleanup/values.yaml.tmp chart/k8s-cleanup/values.yaml
       - name: Package chart
         run: |
           set -euo pipefail
@@ -166,8 +156,8 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: oras-project/setup-oras@v1
+      - uses: actions/checkout@v7
+      - uses: oras-project/setup-oras@v2
       - run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u ${{ github.actor }} --password-stdin
       - name: Push artifacthub-repo.yml if present
         if: ${{ hashFiles('artifacthub-repo.yml') != '' }}

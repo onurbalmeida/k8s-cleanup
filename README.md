@@ -19,6 +19,9 @@ A fast, safe CLI to clean up **old Pods and Jobs** in Kubernetes. Defaults to **
 - Clean up Pods (`Completed`, `Failed`, `Evicted`) and Jobs (`Succeeded`, `Failed`)
 - Dry-run by default, with JSON output and NDJSON audit file
 - All-namespaces mode with exclusions and label/field selectors
+- Separate age thresholds for completed, failed and evicted resources
+- Deletion limit per run (`--max-deletions`), oldest first
+- Run summary, optionally sent to a webhook or Slack
 - Concurrency for faster deletions
 - Exit codes that integrate with CI
 - Shell completions and one-line `version` like `kind`
@@ -40,10 +43,12 @@ go install github.com/onurbalmeida/k8s-cleanup@latest
 
 ### Option 3: Docker/OCI (GHCR)
 ```bash
-docker run --rm -v $HOME/.kube:/root/.kube:ro \
+docker run --rm --user "$(id -u)" \
+  -v "$HOME/.kube:/kube:ro" -e KUBECONFIG=/kube/config \
   ghcr.io/onurbalmeida/k8s-cleanup:<tag> \
   run --all-namespaces --older-than 24h --dry-run
 ```
+The image runs as non-root (UID 65532); `--user` lets it read your own kubeconfig.
 
 ### Option 4: Helm (CronJob)
 ```bash
@@ -78,6 +83,17 @@ Delete only Completed pods older than 7d in one namespace:
 k8s-cleanup run --namespace my-ns --older-than 7d --completed --failed=false --evicted=false --dry-run=false
 ```
 
+Remove completed after 1h, keep failed for 7d, at most 100 resources per run:
+```bash
+k8s-cleanup run --all-namespaces --completed-older-than 1h --failed-older-than 7d --max-deletions 100 --dry-run=false
+```
+
+Notify Slack when something was deleted or failed:
+```bash
+export K8S_CLEANUP_WEBHOOK_URL="<your incoming webhook URL>"
+k8s-cleanup run --all-namespaces --older-than 7d --dry-run=false --webhook-format slack
+```
+
 Label selector and audit to file:
 ```bash
 k8s-cleanup run --all-namespaces --label-selector app=myapp --older-than 48h --output json --audit-file audit.ndjson
@@ -103,7 +119,10 @@ k8s-cleanup run [flags]
 
 Flags:
   --dry-run                         Simulate without deleting (default true)
-  --older-than string               Age threshold (e.g., 30m, 24h, 7d) (default "24h")
+  --older-than string               Age threshold (e.g., 30m, 24h, 7d, 2w) (default "24h")
+  --completed-older-than string     Age threshold for Completed/Succeeded (default: --older-than)
+  --failed-older-than string        Age threshold for Failed (default: --older-than)
+  --evicted-older-than string       Age threshold for Evicted (default: --older-than)
   --kind strings                    Resource kinds: pod,job (default [pod,job])
   --namespace string                Target namespace (default "default")
   --all-namespaces                  Process all namespaces
@@ -115,9 +134,13 @@ Flags:
   --evicted                         Include Evicted pods (default true)
   --protect string                  Protect resources with this label key[=value] (default "keep=true")
   --concurrency int                 Concurrent deletions (default 10)
+  --max-deletions int               Delete at most N resources per run, oldest first (0 = no limit)
   --output string                   Output format: text|json (default "text")
   --audit-file string               Write NDJSON audit events to file
-  --exit-nonzero-on-changes         Exit with code 2 if there are candidates (dry-run)
+  --exit-nonzero-on-changes         Exit with code 2 if resources were deleted, or would be in dry-run
+  --webhook-url string              POST the run summary to this URL (prefer K8S_CLEANUP_WEBHOOK_URL)
+  --webhook-format string           Webhook payload: json|slack (default "json")
+  --webhook-on string               When to notify: always|changes|errors (default "changes")
   --log-level string                Log level: trace|debug|info|warn|error (default "info")
 ```
 
@@ -126,6 +149,8 @@ Global flags:
 --config string                     Config file (YAML)
 --log-level string                  Log level for all commands
 ```
+
+Age is measured from the start time for Pods and from the completion time for Jobs. Failed Jobs have no completion time, so their creation time is used.
 
 ### JSON Output
 ```json
@@ -143,9 +168,28 @@ Global flags:
 ]
 ```
 
+A resource that disappeared before it could be deleted has `"alreadyGone": true`.
+
+### Webhook
+The summary is sent once, with a 10s timeout. A failed notification is logged as a warning and does not change the exit code. `changes` also notifies when the run fails.
+
+```json
+{
+  "version": "v0.2.0",
+  "ts": "2026-12-28T02:00:05Z",
+  "summary": {
+    "dryRun": false,
+    "candidates": 3, "deleted": 2, "alreadyGone": 0, "errors": 0, "skipped": 1,
+    "groups": {
+      "pod/Failed": { "candidates": 3, "deleted": 2, "alreadyGone": 0, "errors": 0, "skipped": 1 }
+    }
+  }
+}
+```
+
 ### Exit Codes
-- `0` no candidates / no changes
-- `2` changes detected or performed
+- `0` success, whether or not anything was deleted
+- `2` only with `--exit-nonzero-on-changes`: resources were deleted, or would be in dry-run
 - `3` errors occurred
 
 ---
@@ -157,6 +201,9 @@ Global flags:
 Example `cleanup.yaml`:
 ```yaml
 olderThan: 24h
+completedOlderThan: 1h
+failedOlderThan: 7d
+maxDeletions: 100
 kinds: [pod, job]
 allNamespaces: true
 excludeNamespaces: [kube-system, kube-public, local-path-storage]
@@ -171,6 +218,7 @@ exitNonZeroOnChanges: false
 
 Environment:
 - `KUBECONFIG` to point to your kubeconfig
+- `K8S_CLEANUP_WEBHOOK_URL` to set the webhook URL without exposing it in the arguments
 
 ---
 
@@ -183,11 +231,14 @@ kind: ClusterRole
 metadata: { name: k8s-cleanup }
 rules:
 - apiGroups: [""]       # core
-  resources: ["pods","namespaces"]
-  verbs: ["get","list","watch","delete"]
+  resources: ["namespaces"]
+  verbs: ["list"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["list","delete"]
 - apiGroups: ["batch"]
-  resources: ["jobs","cronjobs"]
-  verbs: ["get","list","watch","delete"]
+  resources: ["jobs"]
+  verbs: ["list","delete"]
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -210,7 +261,7 @@ subjects:
 
 ## Development
 
-Prereqs: Go ≥ 1.22, Docker (for e2e), kind, kubectl.
+Prereqs: Go ≥ 1.27, Docker (for e2e), kind, kubectl.
 
 ```bash
 make tidy
@@ -233,14 +284,10 @@ golangci-lint run
 
 ## CI/CD
 
-- `ci.yml` runs unit tests on PRs and main, e2e on main, and publishes images `:main` and `:sha-XXXX` to GHCR.
-- `release.yml` on tag `vX.Y.Z` publishes multi-arch images `:vX.Y.Z` and `:latest`, attaches binaries to GitHub Release, and pushes the Helm chart to GHCR as OCI.
+- `ci.yml` runs unit tests, govulncheck, chart checks and an image scan on PRs and main. On main it also runs e2e and publishes images `:main` and `:sha-XXXX` to GHCR.
+- `release.yml` runs on every push to main: it tests, creates the next tag, then publishes the images `:vX.Y.Z` and `:latest`, the binaries and the Helm chart.
 
-Release:
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
+The tag is a patch bump by default. Put `#minor` or `#major` in a commit message to change that, or `#none` to skip the tag. Update `CHANGELOG.md` and the annotations in `chart/k8s-cleanup/Chart.yaml` before merging.
 
 ---
 
@@ -249,7 +296,6 @@ git push origin v0.1.0
 - Krew plugin (`kubectl cleanup`)
 - More resource kinds (PVCs by finalizer/age)
 - TTL policies per namespace via config
-- Slack/Webhook notifications
 
 ---
 

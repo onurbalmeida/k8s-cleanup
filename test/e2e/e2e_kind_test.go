@@ -140,9 +140,7 @@ spec:
 		"--dry-run=false",
 	}, "")
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 2 {
-			t.Fatalf("real run failed: %v\n%s", err, out)
-		}
+		t.Fatalf("real run failed: %v\n%s", err, out)
 	}
 
 	jout, err := run(ctx, root, "kubectl", []string{"-n", ns, "get", "jobs", "-o", "json"}, "")

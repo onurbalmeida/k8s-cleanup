@@ -2,15 +2,33 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sort"
 	"time"
 
 	"github.com/onurbalmeida/k8s-cleanup/internal/helpers"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/pager"
 )
 
+// ErrAlreadyGone reports that a candidate disappeared between scan and delete,
+// e.g. a Pod removed together with its Job.
+var ErrAlreadyGone = errors.New("resource already gone")
+
 type Config struct {
-	OlderThan         time.Duration
+	OlderThan time.Duration
+	// Per-state overrides of OlderThan; nil means "use OlderThan".
+	CompletedOlderThan *time.Duration
+	FailedOlderThan    *time.Duration
+	EvictedOlderThan   *time.Duration
+
 	Kinds             []string
 	AllNamespaces     bool
 	Namespaces        []string
@@ -28,6 +46,7 @@ type Candidate struct {
 	Kind      string
 	Namespace string
 	Name      string
+	UID       types.UID
 	State     string
 	Age       time.Duration
 }
@@ -41,96 +60,115 @@ func New(kube kubernetes.Interface, cfg Config) *Engine {
 	return &Engine{kube: kube, cfg: cfg}
 }
 
+// FindCandidates returns every resource that matches the filters, oldest first.
 func (e *Engine) FindCandidates(ctx context.Context) ([]Candidate, error) {
 	namespaces, err := e.resolveNamespaces(ctx)
 	if err != nil {
 		return nil, err
 	}
-	cutoff := time.Now().Add(-e.cfg.OlderThan)
+	now := time.Now()
+	opts := metav1.ListOptions{
+		LabelSelector: e.cfg.LabelSelector,
+		FieldSelector: e.cfg.FieldSelector,
+	}
 	var out []Candidate
+	consider := func(kind string, meta metav1.ObjectMeta, state string, ref time.Time) {
+		age := now.Sub(ref)
+		if e.protected(meta.Labels) || !e.stateIncluded(state) || age < e.threshold(state) {
+			return
+		}
+		out = append(out, Candidate{
+			Kind:      kind,
+			Namespace: meta.Namespace,
+			Name:      meta.Name,
+			UID:       meta.UID,
+			State:     state,
+			Age:       age,
+		})
+	}
 
 	if helpers.HasKind(e.cfg.Kinds, "pod") {
 		for _, ns := range namespaces {
-			list, err := e.kube.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
-				LabelSelector: e.cfg.LabelSelector,
-				FieldSelector: e.cfg.FieldSelector,
+			err := pager.New(func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
+				return e.kube.CoreV1().Pods(ns).List(ctx, o)
+			}).EachListItem(ctx, opts, func(obj runtime.Object) error {
+				p, ok := obj.(*corev1.Pod)
+				if !ok {
+					return fmt.Errorf("unexpected object %T in pod list", obj)
+				}
+				ref := p.CreationTimestamp.Time
+				if p.Status.StartTime != nil {
+					ref = p.Status.StartTime.Time
+				}
+				consider("pod", p.ObjectMeta, helpers.PodState(p), ref)
+				return nil
 			})
 			if err != nil {
-				return nil, err
-			}
-			for i := range list.Items {
-				p := list.Items[i]
-				if e.protected(p.Labels) {
-					continue
-				}
-				state := helpers.PodState(&p)
-				if !e.stateIncluded(state) {
-					continue
-				}
-				ts := p.CreationTimestamp.Time
-				if p.Status.StartTime != nil {
-					ts = p.Status.StartTime.Time
-				}
-				if ts.After(cutoff) {
-					continue
-				}
-				out = append(out, Candidate{
-					Kind:      "pod",
-					Namespace: ns,
-					Name:      p.Name,
-					State:     state,
-					Age:       time.Since(ts),
-				})
+				return nil, fmt.Errorf("list pods in namespace %q: %w", ns, err)
 			}
 		}
 	}
 
 	if helpers.HasKind(e.cfg.Kinds, "job") {
 		for _, ns := range namespaces {
-			list, err := e.kube.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{
-				LabelSelector: e.cfg.LabelSelector,
-				FieldSelector: e.cfg.FieldSelector,
+			err := pager.New(func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
+				return e.kube.BatchV1().Jobs(ns).List(ctx, o)
+			}).EachListItem(ctx, opts, func(obj runtime.Object) error {
+				j, ok := obj.(*batchv1.Job)
+				if !ok {
+					return fmt.Errorf("unexpected object %T in job list", obj)
+				}
+				consider("job", j.ObjectMeta, helpers.JobState(j), helpers.JobRefTime(j))
+				return nil
 			})
 			if err != nil {
-				return nil, err
-			}
-			for i := range list.Items {
-				j := list.Items[i]
-				if e.protected(j.Labels) {
-					continue
-				}
-				state := helpers.JobState(&j)
-				if !e.stateIncluded(state) {
-					continue
-				}
-				ref := helpers.JobRefTime(&j)
-				if ref.After(cutoff) {
-					continue
-				}
-				out = append(out, Candidate{
-					Kind:      "job",
-					Namespace: ns,
-					Name:      j.Name,
-					State:     state,
-					Age:       time.Since(ref),
-				})
+				return nil, fmt.Errorf("list jobs in namespace %q: %w", ns, err)
 			}
 		}
 	}
 
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Age > out[j].Age })
 	return out, nil
 }
 
+// Delete removes the candidate. It returns ErrAlreadyGone when the scanned
+// object no longer exists, including when a new object now uses its name.
 func (e *Engine) Delete(ctx context.Context, c Candidate) error {
 	pp := metav1.DeletePropagationForeground
+	opts := metav1.DeleteOptions{PropagationPolicy: &pp}
+	if c.UID != "" {
+		opts.Preconditions = &metav1.Preconditions{UID: &c.UID}
+	}
+	var err error
 	switch c.Kind {
 	case "pod":
-		return e.kube.CoreV1().Pods(c.Namespace).Delete(ctx, c.Name, metav1.DeleteOptions{PropagationPolicy: &pp})
+		err = e.kube.CoreV1().Pods(c.Namespace).Delete(ctx, c.Name, opts)
 	case "job":
-		return e.kube.BatchV1().Jobs(c.Namespace).Delete(ctx, c.Name, metav1.DeleteOptions{PropagationPolicy: &pp})
+		err = e.kube.BatchV1().Jobs(c.Namespace).Delete(ctx, c.Name, opts)
 	default:
-		return nil
+		return fmt.Errorf("unsupported kind %q", c.Kind)
 	}
+	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+		return ErrAlreadyGone
+	}
+	return err
+}
+
+// threshold returns the minimum age for a state, falling back to OlderThan.
+func (e *Engine) threshold(state string) time.Duration {
+	var d *time.Duration
+	switch lower(state) {
+	case "succeeded":
+		d = e.cfg.CompletedOlderThan
+	case "failed":
+		d = e.cfg.FailedOlderThan
+	case "evicted":
+		d = e.cfg.EvictedOlderThan
+	}
+	if d == nil {
+		return e.cfg.OlderThan
+	}
+	return *d
 }
 
 func (e *Engine) resolveNamespaces(ctx context.Context) ([]string, error) {

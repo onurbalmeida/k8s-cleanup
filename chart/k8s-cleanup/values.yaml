@@ -1,13 +1,38 @@
 image:
   repository: ghcr.io/onurbalmeida/k8s-cleanup
+  # Defaults to the chart appVersion
   tag: ""
   pullPolicy: IfNotPresent
 
+imagePullSecrets: []
+
+# Cron expression. Leave empty to run once as a Job.
 schedule: "0 2 * * *"
+
+# Only used when schedule is set
+cronjob:
+  # IANA name, e.g. "Europe/Lisbon". Requires Kubernetes >= 1.27.
+  timeZone: ""
+  concurrencyPolicy: Forbid
+  suspend: false
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  # Seconds; null means no deadline
+  startingDeadlineSeconds: null
+
+# Retries before the Job is marked as failed
+backoffLimit: 1
+# Seconds to keep finished Jobs; null keeps them
+ttlSecondsAfterFinished: null
 
 args:
   dryRun: true
+  # Units: m, h, d, w (e.g. 30m, 24h, 7d, 1d12h)
   olderThan: "24h"
+  # Per-state thresholds; empty uses olderThan
+  completedOlderThan: ""
+  failedOlderThan: ""
+  evictedOlderThan: ""
   kinds: ["pod","job"]
   allNamespaces: true
   namespace: ""
@@ -19,11 +44,24 @@ args:
   evicted: true
   protect: "keep=true"
   concurrency: 10
+  # Delete at most N resources per run, oldest first (0 = no limit)
+  maxDeletions: 0
   output: "text"
+  # Must be on a writable volume: /tmp (emptyDir) or one from extraVolumes
   auditFile: ""
   exitNonZeroOnChanges: false
   logLevel: "info"
   extra: []
+
+# Posts the run summary. The URL is read from an existing Secret in the
+# release namespace; leave existingSecret empty to disable.
+webhook:
+  existingSecret: ""
+  secretKey: url
+  # json | slack
+  format: json
+  # always | changes | errors (changes includes errors)
+  "on": changes
 
 serviceAccount:
   create: true
@@ -31,6 +69,26 @@ serviceAccount:
 
 rbac:
   create: true
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+extraVolumes: []
+extraVolumeMounts: []
 
 resources: {}
 nodeSelector: {}

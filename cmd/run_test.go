@@ -36,6 +36,8 @@ func Test_Run_Help_ShowsFlags(t *testing.T) {
 		"--all-namespaces", "--exclude-ns", "--label-selector",
 		"--field-selector", "--completed", "--failed", "--evicted",
 		"--protect", "--concurrency", "--output", "--audit-file",
+		"--completed-older-than", "--failed-older-than", "--evicted-older-than",
+		"--max-deletions", "--webhook-url", "--webhook-format", "--webhook-on",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("run help missing flag %q\n%s", want, out)
